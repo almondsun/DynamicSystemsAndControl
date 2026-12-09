@@ -44,6 +44,7 @@ Planta real identificada: r_L ≈ 0.94 Ω, V_F ≈ 0.26 V, C efectiva 14–17 µ
 hardware/      KiCad 10 (esquemático, PCB, reglas), BOM, archivos de producción JLC y
                herramientas (regenerar producción, auditoría de layout)
 firmware/      PlatformIO + STM32Cube HAL: PWM, ADC sincronizado, PI, protecciones, consola
+               (código comentado en español; guía de estudio en firmware/GUIA_ESTUDIO.md)
 laboratorio/   guía de puesta en marcha y ensayos, scripts de adquisición (Analog
                Discovery 3 + serie) y datos crudos
 analisis/      entrega-3 (MATLAB: diseño y simulación), entrega-4 (Python: métricas,

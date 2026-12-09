@@ -27,7 +27,8 @@ hardware/bom/            BOM maestro (español): LCSC, Basic/Extended, "Local" =
 hardware/produccion/     archivos subidos a JLC: gerbers/, zip, BOM_JLC, CPL_JLC (generados)
 hardware/herramientas/   make_jlc_files.py (regenera produccion/), check_layout.py +
                          layout_checklist.md (auditoría de layout con checklist con fuentes)
-firmware/                PlatformIO + STM32Cube HAL para la NUCLEO-L432KC (src/: main, hw, control)
+firmware/                PlatformIO + STM32Cube HAL para la NUCLEO-L432KC (src/: main, hw, control);
+                         GUIA_ESTUDIO.md = orden de lectura y preguntas para la sustentación
 laboratorio/             guia-puesta-en-marcha.md (inspección, energizado por etapas, ensayos E4),
                          scripts/ (cl_event.py, run_suite.py: AD3 + consola serie),
                          datos/ (capturas crudas; ver §6)

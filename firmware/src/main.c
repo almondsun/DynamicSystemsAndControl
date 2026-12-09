@@ -1,11 +1,62 @@
-/* main.c - Buck Rev C firmware (NUCLEO-L432KC): open-loop bring-up and the
- * Entrega 4 closed-loop PI, driven from a serial console (115200 8N1, 'h').
+/* =============================================================================
+ * main.c — Firmware del Buck Rev C (NUCLEO-L432KC)
+ * =============================================================================
  *
- * Safety: PWM off, loads off and PI off at boot; open-loop duty ramped
- * (1 %/20 ms) and clamped to 0.85; unramped steps <= 0.15; PI starts bumpless
- * with a 0.05 V/ms reference ramp and only with VIN present; the ADC interrupt
- * trips the PWM if VOUT > 8.5 V, VIN > 13 V or VIN < 9 V for 3 ms; 0.5 s
- * watchdog. Any reset leaves Q1 off by hardware (R2).
+ * QUÉ HACE: puesta en marcha en lazo abierto y el PI de la Entrega 4 en lazo
+ * cerrado, todo manejado desde una consola serie (115200 8N1; 'h' = ayuda).
+ *
+ * CÓMO ESTÁ ORGANIZADO EL FIRMWARE (orden sugerido para estudiarlo)
+ *
+ *   control.c  sección 5 (pi_update) y 7 (control_on_sample)  <- EL CONTROL
+ *   hw.c       sección 5 (PWM) y 6 (ADC disparado por TIM1)   <- EL MUESTREO
+ *   main.c     este archivo: arranque, consola y lazo principal
+ *
+ *   Guía con orden de lectura y preguntas probables: firmware/GUIA_ESTUDIO.md
+ *
+ *   Hay DOS "hilos" de ejecución:
+ *
+ *   1) Interrupción del ADC, cada 50 us (20 kHz), prioridad máxima:
+ *        TIM1 inicia el periodo -> ADC mide VOUT y VIN -> control_on_sample()
+ *        -> protecciones -> PI -> nuevo d en CCR1 (se aplica el periodo siguiente)
+ *
+ *   2) Lazo principal (main), sin plazos estrictos:
+ *        alimenta el watchdog, atiende comandos de la consola, avisa de
+ *        disparos, hace la rampa de d en lazo abierto, imprime 'log' y 'dump'.
+ *
+ *   El PI NO corre en main: si la consola se demora, el control no se entera.
+ *
+ * SEGURIDAD
+ *   - Al arrancar: PWM apagado, cargas apagadas y PI apagado.
+ *   - Lazo abierto: d sube en rampa (1 % cada 20 ms) y se limita a 0.85; los
+ *     escalones sin rampa ('step') son de 0.15 como máximo.
+ *   - El PI arranca sin salto, con rampa de referencia de 0.05 V/ms y solo si
+ *     hay VIN.
+ *   - La interrupción del ADC apaga el PWM si VOUT > 8.5 V, VIN > 13 V o
+ *     VIN < 9 V durante 3 ms.
+ *   - Watchdog de 0.5 s. Cualquier reinicio deja Q1 apagado por hardware (R2).
+ *
+ * CONTENIDO DEL ARCHIVO
+ *   1. Constantes y estado de lazo abierto
+ *   2. Ayudas para imprimir
+ *   3. Lectura de argumentos
+ *   4. Cambios de estado (apagar, marcar evento)
+ *   5. Comandos de la consola            <- 'pi', 'v', 'a', 'b' son los de la demo
+ *   6. Tabla de comandos e intérprete
+ *   7. Tareas del lazo principal
+ *   8. main(): arranque y lazo infinito
+ *
+ * SECUENCIA DE LA DEMO (lo mismo que hace laboratorio/scripts/run_suite.py)
+ *   a 1          carga nominal de 6 Ω (7.2 Ω ‖ 36 Ω)
+ *   pi on        arranque suave hasta 6 V
+ *   (pi off)     'cal' solo se acepta en lazo abierto
+ *   cal 5.991    calibra VOUT con la lectura del multímetro
+ *   (pi on)
+ *   v 7 / v 6    escalón de referencia 6→7 V y regreso
+ *   v 5 / v 6    escalón de referencia 6→5 V y regreso
+ *   a 0 / a 1    carga +20 % (6 → 7.2 Ω) y regreso
+ *   b 1 / b 0    carga −20 % (6 → 4.8 Ω) y regreso (¡corto: los inductores se calientan!)
+ *   dump         descarga el registro del último evento
+ *   x            apagado inmediato
  */
 #include <ctype.h>
 #include <math.h>
@@ -19,26 +70,34 @@
 #include "control.h"
 #include "hw.h"
 
+/* ============================================================================
+ * 1. CONSTANTES Y ESTADO DE LAZO ABIERTO
+ * ========================================================================== */
+
 #define FW_VERSION         "2.0"
-#define RAMP_COUNTS_PER_MS 2u   /* 2/4000 per ms = 1 % per 20 ms */
-#define STEP_MAX_COUNTS    600u /* 0.15 */
+#define RAMP_COUNTS_PER_MS 2u   /* 2/4000 por ms = 1 % cada 20 ms */
+#define STEP_MAX_COUNTS    600u /* 600/4000 = 0.15: escalón máximo de 'step' */
 #define LOG_MIN_PERIOD_MS  10u
 #define LOG_MAX_PERIOD_MS  60000u
-#define LINE_MAX           48u
-#define OUT_MAX            192u
-#define TS_US              50   /* nominal PWM period for the dump time axis */
+#define LINE_MAX           48u  /* largo máximo de un comando */
+#define OUT_MAX            192u /* largo máximo de una línea impresa */
+#define TS_US              50   /* periodo PWM nominal para el eje de tiempo de 'dump' */
 
+/* Verificación en tiempo de compilación: el límite de d no puede pasar del periodo. */
 _Static_assert(PWM_MAX_COUNTS <= PWM_PERIOD_COUNTS, "duty clamp above period");
 
-static uint32_t duty_now;    /* open loop: counts written to the timer */
-static uint32_t duty_target; /* open loop: ramp target, counts */
+static uint32_t duty_now;    /* lazo abierto: cuentas escritas en el timer */
+static uint32_t duty_target; /* lazo abierto: objetivo de la rampa, en cuentas */
 static uint32_t log_period_ms;
 static uint32_t log_last_ms;
-static uint32_t dump_next;   /* next capture row to print */
+static uint32_t dump_next;   /* próxima fila de la captura por imprimir */
 static bool dumping;
 
-/* ---------- output helpers ---------- */
+/* ============================================================================
+ * 2. AYUDAS PARA IMPRIMIR
+ * ========================================================================== */
 
+/* printf hacia la consola serie. */
 static void out(const char *fmt, ...)
 {
     char buf[OUT_MAX];
@@ -51,7 +110,7 @@ static void out(const char *fmt, ...)
     }
 }
 
-/* counts -> "0.xxxx" */
+/* cuentas -> "0.xxxx" (ciclo de trabajo con 4 decimales, sin usar float en printf) */
 static const char *duty_str(uint32_t counts, char *buf, size_t len)
 {
     const uint32_t d4 = (counts * 10000u + PWM_PERIOD_COUNTS / 2u) / PWM_PERIOD_COUNTS;
@@ -61,7 +120,7 @@ static const char *duty_str(uint32_t counts, char *buf, size_t len)
 
 static uint32_t to_mv(float v) { return (v <= 0.0f) ? 0u : (uint32_t)(v * 1000.0f + 0.5f); }
 
-/* mV -> "x.xxx" */
+/* mV -> "x.xxx" (voltios con 3 decimales) */
 static const char *mv_str(uint32_t mv, char *buf, size_t len)
 {
     snprintf(buf, len, "%lu.%03lu", (unsigned long)(mv / 1000u), (unsigned long)(mv % 1000u));
@@ -70,8 +129,11 @@ static const char *mv_str(uint32_t mv, char *buf, size_t len)
 
 static void prompt(void) { out("> "); }
 
-/* ---------- argument parsing ---------- */
+/* ============================================================================
+ * 3. LECTURA DE ARGUMENTOS (todo lo que llega por la consola se valida)
+ * ========================================================================== */
 
+/* Número decimal dentro de [lo, hi]; rechaza texto, NaN e infinito. */
 static bool parse_float(const char *s, float lo, float hi, float *v)
 {
     if (s == NULL) {
@@ -86,10 +148,11 @@ static bool parse_float(const char *s, float lo, float hi, float *v)
     return true;
 }
 
+/* Ciclo de trabajo 0 … 0.85 -> cuentas del timer. */
 static bool parse_duty(const char *s, uint32_t *counts)
 {
     float d;
-    if (!parse_float(s, 0.0f, 0.86f, &d)) { /* range check before converting */
+    if (!parse_float(s, 0.0f, 0.86f, &d)) { /* primero el rango, luego la conversión */
         return false;
     }
     const uint32_t c = (uint32_t)(d * (float)PWM_PERIOD_COUNTS + 0.5f);
@@ -100,6 +163,7 @@ static bool parse_duty(const char *s, uint32_t *counts)
     return true;
 }
 
+/* "0" o "1". */
 static bool parse_bit(const char *s, bool *on)
 {
     if (s != NULL && (strcmp(s, "0") == 0 || strcmp(s, "1") == 0)) {
@@ -109,8 +173,11 @@ static bool parse_bit(const char *s, bool *on)
     return false;
 }
 
-/* ---------- state changes ---------- */
+/* ============================================================================
+ * 4. CAMBIOS DE ESTADO
+ * ========================================================================== */
 
+/* Apagado total: sale del PI y lleva el PWM a 0 de inmediato. */
 static void pwm_stop_now(void)
 {
     control_force_open();
@@ -119,12 +186,15 @@ static void pwm_stop_now(void)
     duty_target = 0u;
 }
 
+/* EVENTO: invierte TRIG (dispara el osciloscopio) y pide una captura al
+ * firmware. Así el AD3 y el registro interno quedan alineados en t = 0. */
 static void mark_event(void)
 {
     hw_trig_set(!hw_trig_get());
     control_mark_event();
 }
 
+/* Los comandos de lazo abierto no se permiten con el PI activo. */
 static bool require_open(void)
 {
     if (control_is_closed()) {
@@ -134,8 +204,13 @@ static bool require_open(void)
     return true;
 }
 
-/* ---------- commands ---------- */
+/* ============================================================================
+ * 5. COMANDOS DE LA CONSOLA
+ *    Cada comando es una función cmd_xxx(arg); la tabla de la sección 6 asocia
+ *    el texto escrito con la función.
+ * ========================================================================== */
 
+/* h / ?  — ayuda */
 static void cmd_help(const char *arg)
 {
     (void)arg;
@@ -159,9 +234,10 @@ static void cmd_help(const char *arg)
         "  cal <V>      calibra VOUT con la lectura del multimetro\r\n"
         "  vmin <0|1>   proteccion VIN baja (1 = activa)\r\n"
         "Evento = invierte TRIG y dispara una captura.\r\n";
-    hw_uart_write(help, sizeof help - 1u); /* longer than the out() buffer */
+    hw_uart_write(help, sizeof help - 1u); /* más largo que el buffer de out() */
 }
 
+/* s  — estado: modo, referencia, d, VIN, VOUT, cargas, calibración */
 static void cmd_status(const char *arg)
 {
     (void)arg;
@@ -180,6 +256,7 @@ static void cmd_status(const char *arg)
     out("muestras=%lu  t=%lu ms\r\n", (unsigned long)control_sample_count(), (unsigned long)hw_millis());
 }
 
+/* d 0.60  — LAZO ABIERTO: fija el objetivo; open_loop_tick() hace la rampa */
 static void cmd_duty(const char *arg)
 {
     uint32_t c;
@@ -194,6 +271,7 @@ static void cmd_duty(const char *arg)
     out("OK\r\n");
 }
 
+/* step 0.70  — LAZO ABIERTO: escalón de d sin rampa (identificación de la planta) */
 static void cmd_step(const char *arg)
 {
     uint32_t c;
@@ -220,14 +298,15 @@ static void cmd_step(const char *arg)
     out("OK\r\n");
 }
 
+/* pi on / pi off  — cerrar o abrir el lazo */
 static void cmd_pi(const char *arg)
 {
     if (arg != NULL && strcmp(arg, "on") == 0) {
         if (control_is_closed()) {
             out("PI ya activo\r\n");
         } else if (control_pi_start(control_vref_target())) {
-            duty_target = duty_now; /* stop any open-loop ramp */
-            mark_event(); /* captures the soft start */
+            duty_target = duty_now; /* detiene cualquier rampa de lazo abierto */
+            mark_event();           /* registra el arranque suave */
             out("OK: PI activo, vref en rampa hacia el objetivo\r\n");
         } else {
             out("ERROR: VIN < 10.5 V, enciende la fuente (o 'vmin 0' para probar sin potencia)\r\n");
@@ -241,6 +320,7 @@ static void cmd_pi(const char *arg)
     }
 }
 
+/* v 7  — con PI: ESCALÓN de referencia (ensayos 1 y 2). Sin PI: objetivo del próximo 'pi on'. */
 static void cmd_vref(const char *arg)
 {
     float v;
@@ -253,15 +333,16 @@ static void cmd_vref(const char *arg)
         out("OK: objetivo para 'pi on'\r\n");
         return;
     }
-    hw_trig_set(!hw_trig_get()); /* same instant as the reference step */
+    hw_trig_set(!hw_trig_get()); /* TRIG en el mismo instante del escalón */
     if (control_vref_step(v)) {
         out("OK\r\n");
     } else {
-        hw_trig_set(!hw_trig_get());
+        hw_trig_set(!hw_trig_get()); /* escalón rechazado: TRIG vuelve a su nivel */
         out("ERROR: escalon mayor a 1.5 V o rampa en curso\r\n");
     }
 }
 
+/* x  — APAGADO inmediato */
 static void cmd_x(const char *arg)
 {
     (void)arg;
@@ -269,6 +350,8 @@ static void cmd_x(const char *arg)
     out("PWM OFF, PI OFF\r\n");
 }
 
+/* a 0|1, b 0|1  — conecta o desconecta una carga y marca el evento (ensayos 3 y 4):
+ *   A=1 B=0 -> 6 Ω nominal;  A=0 -> 7.2 Ω (+20 %);  A=1 B=1 -> 4.8 Ω (−20 %) */
 static void cmd_load(load_sw_t sw, const char *arg)
 {
     bool on;
@@ -284,6 +367,7 @@ static void cmd_load(load_sw_t sw, const char *arg)
 static void cmd_load_a(const char *arg) { cmd_load(LOAD_SW_A, arg); }
 static void cmd_load_b(const char *arg) { cmd_load(LOAD_SW_B, arg); }
 
+/* t 0|1  — TRIG manual */
 static void cmd_trig(const char *arg)
 {
     bool on;
@@ -295,6 +379,7 @@ static void cmd_trig(const char *arg)
     out("OK\r\n");
 }
 
+/* log 100  — imprime una fila CSV cada 100 ms (0 = apagado) */
 static void cmd_log(const char *arg)
 {
     char *end = NULL;
@@ -311,6 +396,7 @@ static void cmd_log(const char *arg)
     }
 }
 
+/* dump  — empieza a imprimir la última captura (dump_tick() la imprime por filas) */
 static void cmd_dump(const char *arg)
 {
     (void)arg;
@@ -323,10 +409,11 @@ static void cmd_dump(const char *arg)
     dumping = true;
 }
 
+/* cal 5.991  — calibra VOUT con el multímetro (solo en lazo abierto) */
 static void cmd_cal(const char *arg)
 {
     float v;
-    if (!require_open()) { /* a gain change would bump the closed loop */
+    if (!require_open()) { /* cambiar la ganancia con el lazo cerrado movería la salida */
         return;
     }
     if (!parse_float(arg, 1.0f, 9.0f, &v) || !control_calibrate_vout(v)) {
@@ -336,6 +423,7 @@ static void cmd_cal(const char *arg)
     out("OK: cal = %lu ppm\r\n", (unsigned long)(control_vout_cal() * 1e6f + 0.5f));
 }
 
+/* vmin 0|1  — activa o desactiva la protección de VIN baja (0 solo sin potencia) */
 static void cmd_vmin(const char *arg)
 {
     bool on;
@@ -346,6 +434,10 @@ static void cmd_vmin(const char *arg)
     control_set_vin_low_guard(on);
     out(on ? "OK: proteccion VIN baja activa\r\n" : "OK: proteccion VIN baja DESACTIVADA (solo sin potencia)\r\n");
 }
+
+/* ============================================================================
+ * 6. TABLA DE COMANDOS E INTÉRPRETE
+ * ========================================================================== */
 
 typedef struct {
     const char *name;
@@ -358,6 +450,8 @@ static const command_t COMMANDS[] = {
     {"t", cmd_trig},     {"log", cmd_log},  {"dump", cmd_dump}, {"cal", cmd_cal},  {"vmin", cmd_vmin},
 };
 
+/* Pasa la línea a minúsculas, la separa en "comando argumento" y busca el
+ * comando en la tabla. */
 static void execute(char *line)
 {
     for (char *p = line; *p != '\0'; p++) {
@@ -377,8 +471,11 @@ static void execute(char *line)
     out("? comando desconocido, 'h' = ayuda\r\n");
 }
 
-/* ---------- main loop tasks ---------- */
+/* ============================================================================
+ * 7. TAREAS DEL LAZO PRINCIPAL
+ * ========================================================================== */
 
+/* Junta los caracteres que llegan por la UART hasta Enter y ejecuta la línea. */
 static void console_poll(void)
 {
     static char line[LINE_MAX];
@@ -391,16 +488,16 @@ static void console_poll(void)
                 line[len] = '\0';
                 len = 0u;
                 execute(line);
-                if (!dumping) { /* dump_tick prints the prompt after "# fin" */
+                if (!dumping) { /* durante un dump, dump_tick imprime el prompt después de "# fin" */
                     prompt();
                 }
             }
-        } else if (c == 0x08 || c == 0x7F) {
+        } else if (c == 0x08 || c == 0x7F) { /* retroceso */
             if (len > 0u) {
                 len--;
                 out("\b \b");
             }
-        } else if (c >= 0x20 && c <= 0x7E && len < LINE_MAX - 1u) {
+        } else if (c >= 0x20 && c <= 0x7E && len < LINE_MAX - 1u) { /* carácter imprimible: eco */
             line[len++] = (char)c;
             const char ch = (char)c;
             hw_uart_write(&ch, 1u);
@@ -408,6 +505,8 @@ static void console_poll(void)
     }
 }
 
+/* Si una protección apagó el PWM (en la interrupción), avisa por la consola y
+ * deja el lazo abierto en d = 0. */
 static void handle_trip(void)
 {
     static const char *const REASON[] = {"", "VOUT > 8.5 V", "VIN > 13 V", "VIN < 9 V"};
@@ -417,12 +516,12 @@ static void handle_trip(void)
     }
     duty_now = 0u;
     duty_target = 0u;
-    hw_pwm_release(); /* duty is 0 now, the ramp starts from there */
+    hw_pwm_release(); /* d ya es 0: una rampa nueva empieza desde ahí */
     out("\r\n*** DISPARO (%s): PWM OFF, PI OFF ***\r\n", REASON[t]);
     prompt();
 }
 
-/* 1 ms: open-loop duty ramp (the PI writes the duty itself when closed). */
+/* Cada 1 ms: rampa de d en lazo abierto (con el lazo cerrado, d lo escribe el PI). */
 static void open_loop_tick(void)
 {
     if (control_is_closed()) {
@@ -437,6 +536,7 @@ static void open_loop_tick(void)
     hw_pwm_set_counts(duty_now);
 }
 
+/* 'log': una fila CSV cada log_period_ms. */
 static void log_tick(uint32_t now)
 {
     if (dumping || log_period_ms == 0u || (now - log_last_ms) < log_period_ms) {
@@ -449,7 +549,8 @@ static void log_tick(uint32_t now)
         (unsigned long)to_mv(control_vout_v()));
 }
 
-/* One capture row per main-loop pass, so the loop and watchdog keep running. */
+/* 'dump': una fila de la captura por vuelta del lazo principal, para que el
+ * watchdog y la consola sigan atendidos mientras se imprimen 2000 filas. */
 static void dump_tick(void)
 {
     if (!dumping) {
@@ -471,8 +572,13 @@ static void dump_tick(void)
     dump_next++;
 }
 
+/* ============================================================================
+ * 8. main(): ARRANQUE Y LAZO INFINITO
+ * ========================================================================== */
 int main(void)
 {
+    /* Arranque: hardware en estado seguro -> factores del ADC -> desde aquí la
+     * interrupción del ADC llama a control_on_sample() cada 50 us. */
     hw_init();
     control_init(hw_vdda_mv());
     hw_start_sampling(control_on_sample);
@@ -486,18 +592,20 @@ int main(void)
     out("PWM OFF, PI OFF, cargas OFF, TRIG 0. 'h' = ayuda\r\n");
     prompt();
 
+    /* Lazo principal: nunca se bloquea. El control NO corre aquí, sino en la
+     * interrupción del ADC; esto solo atiende la consola y las tareas lentas. */
     uint32_t last_ms = hw_millis();
     for (;;) {
-        hw_wdg_kick();
+        hw_wdg_kick();   /* si esta línea deja de ejecutarse, el watchdog reinicia en 0.5 s */
         handle_trip();
         console_poll();
-        if (!dumping && control_capture_poll()) { /* keep snap[] stable during a dump */
+        if (!dumping && control_capture_poll()) { /* no se toca snap[] mientras se imprime */
             out("\r\n[captura lista: %lu muestras, 'dump']\r\n", (unsigned long)control_capture_count());
             prompt();
         }
         dump_tick();
         const uint32_t now = hw_millis();
-        if (now != last_ms) {
+        if (now != last_ms) { /* tareas de cada milisegundo */
             last_ms = now;
             open_loop_tick();
             log_tick(now);
